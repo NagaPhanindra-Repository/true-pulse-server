@@ -1,15 +1,115 @@
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+import re
+from typing import Optional, TypedDict
 
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
 from app.core.config import settings
+from app.db.repositories.document_chunks import retrieve_menu_chunks
 from app.llm.rag import build_prompt, retrieve_chunks
 
 logger = logging.getLogger(__name__)
+
+
+class WorkflowState(TypedDict, total=False):
+    question: str
+    db: object
+    entity_id: int
+    display_name: str
+    top_k: Optional[int]
+    chunks: list
+    menu_chunks: list
+    menu_text: str
+    menu_items: list[str]
+    requested_items: list[str]
+    missing_items: list[str]
+    is_place_order: bool
+    answer: str
+
+
+def _normalize_item(value: str) -> str:
+    return " ".join(value.lower().strip().split())
+
+
+def _parse_json_list(raw_text: str) -> list[str]:
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\[[\s\S]*\]", text)
+        if not match:
+            logger.warning("Failed to parse JSON list from LLM output")
+            return []
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            logger.warning("Failed to parse JSON list from LLM output")
+            return []
+    if not isinstance(data, list):
+        return []
+    cleaned = []
+    for item in data:
+        text = str(item).strip()
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _parse_bool(raw_text: str) -> bool:
+    text = (raw_text or "").strip().lower()
+    if text in {"true", "yes"}:
+        return True
+    if text in {"false", "no"}:
+        return False
+    match = re.search(r"\b(true|false|yes|no)\b", text)
+    if not match:
+        return False
+    return match.group(1) in {"true", "yes"}
+
+
+def _is_place_order(llm: ChatOpenAI, question: str) -> bool:
+    if not question:
+        return False
+    prompt = (
+        "Classify whether the customer request is about placing a food order. "
+        "Respond with true or false only.\n\n"
+        f"Request: {question}"
+    )
+    response = llm.invoke(prompt)
+    content = getattr(response, "content", "") or ""
+    return _parse_bool(content)
+
+
+def _extract_menu_items(llm: ChatOpenAI, menu_text: str) -> list[str]:
+    if not menu_text:
+        return []
+    prompt = (
+        "Extract all distinct menu items from the menu text below. "
+        "Return a JSON array of item names only."
+        "\n\nMenu Text:\n"
+        f"{menu_text}"
+    )
+    response = llm.invoke(prompt)
+    content = getattr(response, "content", "") or ""
+    return _parse_json_list(content)
+
+
+def _extract_requested_items(llm: ChatOpenAI, question: str) -> list[str]:
+    if not question:
+        return []
+    prompt = (
+        "From the customer request below, extract the ordered items. "
+        "Return a JSON array of item names only."
+        "\n\nCustomer Request:\n"
+        f"{question}"
+    )
+    response = llm.invoke(prompt)
+    content = getattr(response, "content", "") or ""
+    return _parse_json_list(content)
 
 
 def create_workflow():
@@ -19,249 +119,112 @@ def create_workflow():
     )
     logger.info("Entity workflow created with model=%s", settings.openai_chat_model)
 
-    def _safe_json_loads(text: str):
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            start = text.find("{")
-            end = text.rfind("}")
-            if start == -1 or end == -1 or end <= start:
-                return None
-            try:
-                return json.loads(text[start : end + 1])
-            except json.JSONDecodeError:
-                return None
-
-    def _detect_order_intent(question: str):
-        system_prompt = (
-            "You are a classifier for food ordering intent. "
-            "Return JSON only with keys: is_order (true/false), items (array of strings)."
+    def fetch_chunks(state: WorkflowState) -> WorkflowState:
+        chunks = retrieve_chunks(
+            state["db"],
+            state["question"],
+            entity_id=state["entity_id"],
+            display_name=state["display_name"],
+            top_k=state.get("top_k"),
         )
-        user_prompt = (
-            "User query:\n"
-            f"{question}\n\n"
-            "If the user wants to place an order, extract item names they want to order. "
-            "If no items are specified, return an empty array."
+        return {"chunks": chunks}
+
+    def build_menu(state: WorkflowState) -> WorkflowState:
+        menu_chunks = retrieve_menu_chunks(
+            state["db"],
+            entity_id=state["entity_id"],
+            display_name=state["display_name"],
         )
-        response = llm.invoke([
-            ("system", system_prompt),
-            ("user", user_prompt),
-        ])
-        payload = _safe_json_loads(response.content or "")
-        if not isinstance(payload, dict):
-            return {"is_order": False, "items": []}
-
-        is_order = bool(payload.get("is_order"))
-        items = payload.get("items") or []
-        if not isinstance(items, list):
-            items = []
-        cleaned_items = [str(item).strip() for item in items if str(item).strip()]
-        return {"is_order": is_order, "items": cleaned_items}
-
-    def _check_menu_items(items: list[str], chunks):
-        if not chunks:
-            return {
-                "all_available": False,
-                "unavailable_items": items,
-            }
-
-        context = "\n\n".join(chunk.content for chunk in chunks if chunk.content)
-        system_prompt = (
-            "You are checking menu availability. "
-            "Return JSON only with keys: all_available (true/false), "
-            "unavailable_items (array of strings)."
+        menu_text = "\n".join(
+            chunk.content for chunk in menu_chunks if getattr(chunk, "content", None)
         )
-        user_prompt = (
-            "Menu context:\n"
-            f"{context}\n\n"
-            "Requested items:\n"
-            f"{', '.join(items)}\n\n"
-            "Based on the menu context only, list which requested items are NOT available."
-        )
-        response = llm.invoke([
-            ("system", system_prompt),
-            ("user", user_prompt),
-        ])
-        payload = _safe_json_loads(response.content or "")
-        if not isinstance(payload, dict):
-            return {"all_available": False, "unavailable_items": items}
+        return {"menu_chunks": menu_chunks, "menu_text": menu_text}
 
-        unavailable = payload.get("unavailable_items") or []
-        if not isinstance(unavailable, list):
-            unavailable = []
-        cleaned_unavailable = [
-            str(item).strip() for item in unavailable if str(item).strip()
+    def extract_menu_items(state: WorkflowState) -> WorkflowState:
+        menu_items = _extract_menu_items(llm, state.get("menu_text", ""))
+        return {"menu_items": menu_items}
+
+    def extract_requested_items(state: WorkflowState) -> WorkflowState:
+        requested_items = _extract_requested_items(llm, state.get("question", ""))
+        return {"requested_items": requested_items}
+
+    def detect_order_intent(state: WorkflowState) -> WorkflowState:
+        is_place_order = _is_place_order(llm, state.get("question", ""))
+        return {"is_place_order": is_place_order}
+
+    def answer_general_question(state: WorkflowState) -> WorkflowState:
+        prompt = build_prompt(state.get("question", ""), state.get("chunks", []))
+        response = llm.invoke(prompt)
+        answer = getattr(response, "content", "") or ""
+        return {"answer": answer}
+
+    def check_availability(state: WorkflowState) -> WorkflowState:
+        menu_items = state.get("menu_items", [])
+        requested_items = state.get("requested_items", [])
+        menu_lookup = {_normalize_item(item) for item in menu_items}
+        missing_items = [
+            item
+            for item in requested_items
+            if _normalize_item(item) not in menu_lookup
         ]
-        all_available = bool(payload.get("all_available")) and not cleaned_unavailable
-        if cleaned_unavailable:
-            all_available = False
-        return {
-            "all_available": all_available,
-            "unavailable_items": cleaned_unavailable,
-        }
+        return {"missing_items": missing_items}
 
-    def _run_parallel_prep(
-        question: str,
-        db,
-        *,
-        entity_id: int,
-        display_name: str,
-        top_k: Optional[int],
-    ):
-        def _detect_task():
-            return _detect_order_intent(question)
+    def respond_available(state: WorkflowState) -> WorkflowState:
+        requested_items = state.get("requested_items", [])
+        items_text = ", ".join(requested_items) if requested_items else "your items"
+        answer = f"Order placed for {items_text}. Pickup in 30 minutes."
+        return {"answer": answer}
 
-        def _retrieve_task():
-            return retrieve_chunks(
-                db,
-                question,
-                entity_id=entity_id,
-                display_name=display_name,
-                top_k=top_k,
-            )
-
-        try:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                intent_future = executor.submit(_detect_task)
-                chunks_future = executor.submit(_retrieve_task)
-                return intent_future.result(), chunks_future.result()
-        except Exception:
-            logger.exception("Parallel prep failed; falling back to sequential.")
-            return _detect_task(), _retrieve_task()
-
-    def node_prepare(state: dict):
-        question = state.get("question")
-        db = state.get("db")
-        entity_id = state.get("entity_id")
-        display_name = state.get("display_name")
-        top_k = state.get("top_k")
-        logger.info(
-            "Generating response, question_len=%s", len(question) if question else 0
+    def respond_missing(state: WorkflowState) -> WorkflowState:
+        missing_items = state.get("missing_items", [])
+        missing_text = ", ".join(missing_items) if missing_items else "items"
+        answer = (
+            f"These items are not available: {missing_text}. "
+            "Please update the items to proceed."
         )
-        order_intent, qa_chunks = _run_parallel_prep(
-            question or "",
-            db,
-            entity_id=entity_id,
-            display_name=display_name,
-            top_k=top_k,
-        )
-        items = order_intent.get("items") if isinstance(order_intent, dict) else []
-        if not isinstance(items, list):
-            items = []
-        return {
-            "question": question,
-            "db": db,
-            "entity_id": entity_id,
-            "display_name": display_name,
-            "top_k": top_k,
-            "order_intent": order_intent,
-            "order_items": items,
-            "qa_chunks": qa_chunks,
-        }
+        return {"answer": answer}
 
-    def route_from_prepare(state: dict):
-        order_intent = state.get("order_intent") or {}
-        if order_intent.get("is_order"):
-            items = state.get("order_items") or []
-            if not items:
-                return "order_require_items"
-            return "order_retrieve_menu"
-        return "qa_generate"
+    def route_by_availability(state: WorkflowState) -> str:
+        return "missing" if state.get("missing_items") else "available"
 
-    def node_order_require_items(state: dict):
-        return {
-            "answer": (
-                "Please share the items you would like to order. "
-                "For example: veg biriyani, paneer tikka, coke."
-            )
-        }
+    def route_by_intent(state: WorkflowState) -> str:
+        return "place_order" if state.get("is_place_order") else "general"
 
-    def node_order_retrieve_menu(state: dict):
-        db = state.get("db")
-        entity_id = state.get("entity_id")
-        display_name = state.get("display_name")
-        top_k = state.get("top_k")
-        items = state.get("order_items") or []
-        if db is None:
-            return {
-                "answer": "Order could not be processed. Please try again shortly."
-            }
-        menu_query = "menu items: " + ", ".join(items)
-        menu_chunks = retrieve_chunks(
-            db,
-            menu_query,
-            entity_id=entity_id,
-            display_name=display_name,
-            top_k=top_k,
-        )
-        return {"menu_chunks": menu_chunks}
+    graph = StateGraph(WorkflowState)
+    graph.add_node("fetch_chunks", fetch_chunks)
+    graph.add_node("detect_order_intent", detect_order_intent)
+    graph.add_node("answer_general_question", answer_general_question)
+    graph.add_node("build_menu", build_menu)
+    graph.add_node("extract_menu_items", extract_menu_items)
+    graph.add_node("extract_requested_items", extract_requested_items)
+    graph.add_node("check_availability", check_availability)
+    graph.add_node("respond_available", respond_available)
+    graph.add_node("respond_missing", respond_missing)
 
-    def node_order_check_availability(state: dict):
-        items = state.get("order_items") or []
-        menu_chunks = state.get("menu_chunks") or []
-        availability = _check_menu_items(items, menu_chunks)
-        if availability["all_available"]:
-            return {
-                "answer": "Order placed. Please come and pick up after 30 minutes."
-            }
-
-        unavailable_items = availability["unavailable_items"]
-        if unavailable_items:
-            unavailable_text = ", ".join(unavailable_items)
-            return {
-                "answer": (
-                    "These items are not available: "
-                    f"{unavailable_text}. Please share a new list to place the order."
-                )
-            }
-        return {
-            "answer": (
-                "Some requested items are not available. "
-                "Please share a new list to place the order."
-            )
-        }
-
-    def node_qa_generate(state: dict):
-        question = state.get("question")
-        db = state.get("db")
-        entity_id = state.get("entity_id")
-        display_name = state.get("display_name")
-        top_k = state.get("top_k")
-        chunks = state.get("qa_chunks")
-        if chunks is None:
-            chunks = retrieve_chunks(
-                db,
-                question,
-                entity_id=entity_id,
-                display_name=display_name,
-                top_k=top_k,
-            )
-        logger.info("Retrieved %s chunks for context", len(chunks))
-        prompt = build_prompt(question, chunks)
-        answer = llm.invoke(prompt)
-        logger.info("Generation completed")
-        return {"answer": answer.content}
-
-    workflow = StateGraph(dict)
-    workflow.add_node("prepare", node_prepare)
-    workflow.add_node("order_require_items", node_order_require_items)
-    workflow.add_node("order_retrieve_menu", node_order_retrieve_menu)
-    workflow.add_node("order_check_availability", node_order_check_availability)
-    workflow.add_node("qa_generate", node_qa_generate)
-
-    workflow.set_entry_point("prepare")
-    workflow.add_conditional_edges(
-        "prepare",
-        route_from_prepare,
+    graph.set_entry_point("fetch_chunks")
+    graph.add_edge("fetch_chunks", "detect_order_intent")
+    graph.add_conditional_edges(
+        "detect_order_intent",
+        route_by_intent,
         {
-            "order_require_items": "order_require_items",
-            "order_retrieve_menu": "order_retrieve_menu",
-            "qa_generate": "qa_generate",
+            "general": "answer_general_question",
+            "place_order": "build_menu",
         },
     )
-    workflow.add_edge("order_retrieve_menu", "order_check_availability")
-    workflow.add_edge("order_require_items", END)
-    workflow.add_edge("order_check_availability", END)
-    workflow.add_edge("qa_generate", END)
+    graph.add_edge("answer_general_question", END)
+    graph.add_edge("build_menu", "extract_menu_items")
+    graph.add_edge("extract_menu_items", "extract_requested_items")
+    graph.add_edge("extract_requested_items", "check_availability")
+    graph.add_conditional_edges(
+        "check_availability",
+        route_by_availability,
+        {
+            "available": "respond_available",
+            "missing": "respond_missing",
+        },
+    )
+    graph.add_edge("respond_available", END)
+    graph.add_edge("respond_missing", END)
 
-    return workflow.compile()
+    return graph.compile()
+

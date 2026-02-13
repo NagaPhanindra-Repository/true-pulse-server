@@ -27,6 +27,21 @@ def retrieve_similar_chunks(
     return db.execute(stmt).scalars().all()
 
 
+def retrieve_menu_chunks(
+    db: Session,
+    *,
+    entity_id: int,
+    display_name: str,
+):
+    stmt = (
+        select(BusinessDocumentChunk)
+        .where(BusinessDocumentChunk.entity_id == entity_id)
+        .where(BusinessDocumentChunk.display_name == display_name)
+        .order_by(BusinessDocumentChunk.chunk_index)
+    )
+    return db.execute(stmt).scalars().all()
+
+
 def store_embedding(
     db: Session,
     *,
